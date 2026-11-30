@@ -18,6 +18,8 @@ depends:
 #include "latest_snapshot.hpp"
 #include "libxr_def.hpp"
 #include "libxr_type.hpp"
+#include "logger.hpp"
+#include "timebase.hpp"
 
 // DM4310 量程：位置 (rad)、速度 (rad/s)、力矩 (N·m)、KP、KD
 // DM4310 ranges: position (rad), velocity (rad/s), torque (N·m), KP, KD
