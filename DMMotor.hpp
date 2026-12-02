@@ -424,6 +424,7 @@ class DMMotor : public Motor
       Disable();
       XR_LOG_WARN("motor %u high temperature detected",
                   static_cast<unsigned>(param_.can_id));
+      return;
     }
     pos = std::clamp(pos, -lsb_.P_MAX, lsb_.P_MAX);
     vel = std::clamp(vel, -lsb_.V_MAX, lsb_.V_MAX);
@@ -466,6 +467,7 @@ class DMMotor : public Motor
       XR_LOG_WARN("motor %u high temperature detected",
                   static_cast<unsigned>(param_.can_id));
       Disable();
+      return;
     }
     pos = std::clamp(pos, -lsb_.P_MAX, lsb_.P_MAX);
     vel = std::clamp(vel, -lsb_.V_MAX, lsb_.V_MAX);
@@ -499,6 +501,7 @@ class DMMotor : public Motor
       Disable();
       XR_LOG_WARN("motor %u high temperature detected",
                   static_cast<unsigned>(param_.can_id));
+      return;
     }
 
     vel = std::clamp(vel, -lsb_.V_MAX, lsb_.V_MAX);
