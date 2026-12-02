@@ -142,7 +142,7 @@ class DMMotor : public Motor
         break;
     }
     // 反馈帧 ID 为 0x10 + can_id
-    uint16_t feedback_id_to_register = 0x10 + param_.can_id;
+    feedback_id_to_register = 0x10 + param_.can_id;
 
     auto rx_callback = LibXR::CAN::Callback::Create(
         [](bool in_isr, DMMotor* self, const LibXR::CAN::ClassicPack& pack)
@@ -230,6 +230,22 @@ class DMMotor : public Motor
    */
   void Control(const MotorCmd& cmd) override
   {
+    switch (cmd.mode) {
+      case ControlMode::MODE_POSITION:
+        feedback_id_to_register = 0x100 + param_.can_id;
+        break;
+      case ControlMode::MODE_VELOCITY:
+        feedback_id_to_register = 0x200 + param_.can_id;
+        break;
+      case ControlMode::MODE_TORQUE:
+        feedback_id_to_register = 0x10 + param_.can_id;
+        break;
+      case ControlMode::MODE_MIT:
+        feedback_id_to_register = 0x10 + param_.can_id;
+        break;
+      default:
+        break;
+    }
     switch (cmd.mode)
     {
       case ControlMode::MODE_POSITION:
@@ -289,6 +305,7 @@ class DMMotor : public Motor
   Motor::Feedback feedback_;
   LibXR::CAN* can_;
   LibXR::LatestSnapshot<LibXR::CAN::ClassicPack> feedback_frame_{LibXR::CAN::ClassicPack{}};
+  uint16_t feedback_id_to_register;
 
   int FloatToUint(float x, float x_min, float x_max, int bits)
   {
