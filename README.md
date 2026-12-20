@@ -1,97 +1,104 @@
 # DMMotor
 
-达妙（DM）电机 CAN 驱动模块，支持 DM4310 与 DM8009 / CAN driver Module for Damiao (DM) motors, supporting the DM4310 and DM8009
+达妙（DM）电机 CAN 驱动模块，支持 MIT、位置速度（PV）、速度（V）和位置速度力矩（PVT）四种协议 / CAN driver for Damiao (DM) motors supporting MIT, position–velocity (PV), velocity (V) and position–velocity–torque (PVT) control
 
 ## 1. 模块作用 / Purpose
 
-DMMotor 封装达妙 CAN 协议并实现 `Motor` 抽象接口。构造时在 CAN 总线上注册一个标准帧回调，接收 ID 为 `0x10 + can_id` 的反馈帧；反馈帧存入 LibXR 的 `LatestSnapshot`，只保留最新一帧。
+`DMMotor` 封装达妙 CAN 协议并实现 `Motor` 抽象接口。每个实例对应一台电机。构造时，驱动在 `can_bus` 上注册标准帧回调，只接收 ID 为 `feedback_id` 的反馈帧。回调通过 LibXR 的 `LatestSnapshot` 保留最新一帧。
 
-`Update()` 取出并解码反馈：`position`（rad）、`omega`（rad/s）、`velocity`（rpm，由 `omega` 换算）、`torque`（N·m）、`temp`（帧内两路温度的较大值）、`error_id`（帧首字节低 4 位）与 `state`（帧首字节高 4 位）；`abs_angle` 取 `position`。`reverse = true` 时，反馈的 `position`、`velocity`、`omega`、`torque` 取反，下发的位置、速度与力矩也取反。
+控制线程调用 `Update()` 解码反馈，再通过 `GetFeedback()` 读取结果。`position` 为位置（rad），`abs_angle` 为归一化到单圈的角度。`omega` 为角速度（rad/s），`velocity` 为换算后的转速（rpm）。`torque` 为力矩（N·m），`temp` 取两路温度的较大值。`state` 和 `error_id` 分别取首字节的高 4 位和低 4 位。
 
-所有控制帧以 `can_id` 为 ID 发送，`Control()` 按 `MotorCmd::mode` 处理：
+`Update()` 在没有新帧或解码成功时返回 `OK`，在反馈帧不足 8 字节时返回 `SIZE_ERR`。`GetLastOnlineTime()` 记录最近一次成功解码的时间。`IsOnline()` 在首次成功解码前返回 `false`，默认超时时间为 100 ms。
 
-| `MotorCmd::mode` | 行为 |
-| --- | --- |
-| `MODE_MIT` | MIT 帧，使用 `position`、`velocity`、`kp`、`kd`、`torque` |
-| `MODE_TORQUE` | MIT 帧，仅 `torque` 有值，位置、速度、`kp`、`kd` 为 0 |
-| `MODE_POSITION` | 位置速度帧，使用 `position`、`velocity`（float） |
-| `MODE_VELOCITY` | 速度帧，使用 `velocity`（float） |
-| `MODE_CURRENT` | 忽略 |
+四种协议统一通过 `motor.Control(cmd)` 下发命令，发送 ID 为 `control_id`。报文格式由实例的 `control_type` 和命令的 `MotorCmd::mode` 共同决定。
 
-下发的位置、速度与力矩先按型号量程限幅，`reduction_ratio` 不参与计算。`Enable()`、`Disable()`、`ClearError()`、`SaveZeroPoint()` 分别发送达妙的使能（`0xFC`）、失能（`0xFD`）、清错（`0xFB`）与保存零点（`0xFE`）特殊帧，`Relax()` 与 `Disable()` 相同。
+| `MotorCmd::mode` | `ControlType` | 行为 |
+| --- | --- | --- |
+| `MODE_MIT` | `MIT` | 发送 `position`、`velocity`、`kp`、`kd` 和前馈力矩 `torque` |
+| `MODE_TORQUE` | `MIT` | 只使用 `torque`，位置、速度、刚度和阻尼均按 0 编码 |
+| `MODE_POSITION` | `PV` | 发送目标位置 `position` 和带方向的速度 `velocity`，均为 `float` |
+| `MODE_POSITION` | `PVT` | 发送目标位置 `position`，取 `velocity` 和 `torque` 的绝对值作为速度和力矩上限 |
+| `MODE_VELOCITY` | `V` | 发送目标速度 `velocity`（`float`） |
+| `MODE_CURRENT` | — | 不发帧，发送状态为 `NOT_SUPPORT` |
 
-MIT 与位置模式下，反馈温度超过 90 ℃ 时发送失能帧并输出 `XR_LOG_WARN`；速度模式的阈值为 85 ℃。该次控制帧随后照常发送。
+命令中的 `velocity` 使用 rad/s，与反馈中的 `omega` 单位相同。`reduction_ratio` 不参与计算。`Control()` 返回 `void`，可通过 `GetLastTxStatus()` 查看发送结果。若命令模式与实例协议不匹配，驱动不发帧，发送状态为 `STATE_ERR`。
 
-除 `Motor` 接口外，公共接口还有 `MITControl(pos, vel, kp, kd, tor)`、`GetAngle()`、`GetTor()` 与 `GetOmega()`。
+`Enable()`、`Disable()`、`ClearError()` 和 `SaveZeroPoint()` 分别发送使能（`0xFC`）、失能（`0xFD`）、清错（`0xFB`）和保存零点（`0xFE`）命令。`Relax()` 等同于 `Disable()`。
 
-DMMotor implements the `Motor` interface on top of the Damiao CAN protocol. Upon construction it registers a standard-frame callback on the CAN bus that receives feedback frames with ID `0x10 + can_id`. Feedback frames are stored in LibXR's `LatestSnapshot`, which keeps only the latest frame.
+`GetAngle()`、`GetOmega()` 和 `GetTorque()` 分别读取最近一次解码的 `position`、`omega` 和 `torque`。
 
-`Update()` pops and decodes the feedback: `position` (rad), `omega` (rad/s), `velocity` (rpm, converted from `omega`), `torque` (N·m), `temp` (the larger of the two temperatures in the frame), `error_id` (low 4 bits of the first byte) and `state` (high 4 bits of the first byte); `abs_angle` takes the value of `position`. With `reverse = true`, the feedback `position`, `velocity`, `omega` and `torque` are negated, as are the position, velocity and torque that are sent.
+`DMMotor` implements the `Motor` interface for the Damiao CAN protocol. Each instance controls one motor. The constructor registers a standard CAN frame callback on `can_bus` for the configured `feedback_id`. The callback stores only the latest frame in LibXR’s `LatestSnapshot`.
 
-All control frames are sent with `can_id` as the ID, and `Control()` handles `MotorCmd::mode` as follows:
+The control thread calls `Update()` to decode the frame and `GetFeedback()` to read the result. `position` is the angle in radians and `abs_angle` wraps it to one revolution. `omega` is angular velocity in rad/s and `velocity` is the same speed in rpm. `torque` is in N·m. `temp` is the higher of the two temperature readings. `state` and `error_id` come from the high and low four bits of the first byte, respectively.
 
-| `MotorCmd::mode` | Behavior |
-| --- | --- |
-| `MODE_MIT` | MIT frame using `position`, `velocity`, `kp`, `kd` and `torque` |
-| `MODE_TORQUE` | MIT frame with only `torque` set; position, velocity, `kp` and `kd` are 0 |
-| `MODE_POSITION` | Position-velocity frame using `position` and `velocity` (float) |
-| `MODE_VELOCITY` | Velocity frame using `velocity` (float) |
-| `MODE_CURRENT` | Ignored |
+`Update()` returns `OK` when no new frame is available or decoding succeeds. A frame shorter than 8 bytes yields `SIZE_ERR`. Only a successful decode updates the timestamp returned by `GetLastOnlineTime()`. `IsOnline()` returns `false` until the first valid frame is decoded. Its default timeout is 100 ms.
 
-The position, velocity and torque that are sent are first clamped to the model range, and `reduction_ratio` is not used in the calculation. `Enable()`, `Disable()`, `ClearError()` and `SaveZeroPoint()` send the Damiao special frames for enable (`0xFC`), disable (`0xFD`), clear error (`0xFB`) and save zero point (`0xFE`) respectively; `Relax()` is the same as `Disable()`.
+All four protocols use `motor.Control(cmd)` to send commands with ID `control_id`. The instance’s `control_type` and the command’s `MotorCmd::mode` determine the frame format.
 
-In MIT and position modes, a feedback temperature above 90 ℃ makes the Module send the disable frame and emit `XR_LOG_WARN`; the threshold in velocity mode is 85 ℃. The control frame of that call is then sent as usual.
+| `MotorCmd::mode` | `ControlType` | Behavior |
+| --- | --- | --- |
+| `MODE_MIT` | `MIT` | Sends `position`, `velocity`, `kp`, `kd` and feedforward `torque` |
+| `MODE_TORQUE` | `MIT` | Uses only `torque` and encodes zero position, velocity, stiffness and damping |
+| `MODE_POSITION` | `PV` | Sends target `position` and signed `velocity` as two `float` values |
+| `MODE_POSITION` | `PVT` | Sends target `position` and uses the magnitudes of `velocity` and `torque` as limits |
+| `MODE_VELOCITY` | `V` | Sends target `velocity` as a single `float` |
+| `MODE_CURRENT` | — | Sends no frame and sets the transmit status to `NOT_SUPPORT` |
 
-Besides the `Motor` interface, the public interface includes `MITControl(pos, vel, kp, kd, tor)`, `GetAngle()`, `GetTor()` and `GetOmega()`.
+Command `velocity` uses rad/s, the same unit as feedback `omega`. The driver ignores `reduction_ratio`. `Control()` returns `void`. Read `GetLastTxStatus()` for the result. If the command mode does not match the configured protocol, the driver sends no frame and sets the status to `STATE_ERR`.
+
+`Enable()`, `Disable()`, `ClearError()` and `SaveZeroPoint()` send the special commands for enable (`0xFC`), disable (`0xFD`), clear error (`0xFB`) and save zero point (`0xFE`), respectively. `Relax()` calls `Disable()`.
+
+`GetAngle()`, `GetOmega()` and `GetTorque()` return the most recently decoded `position`, `omega` and `torque`, respectively.
 
 ## 2. 型号量程 / Model Ranges
 
-`Param::model` 选择量程，对应源码中的宏：
+每台电机通过 `Param::limits`（`DMMotor::LimitParam`）单独配置量程。位置、速度和力矩范围应与达妙上位机中的 `PMAX`、`VMAX`、`TMAX` 一致。四种协议共用这三组范围解码反馈。发送 MIT 命令时，驱动先按配置的五组范围限幅，再编码。下表取自第 5 节的 `motor_yaw1` 实例。
 
-| 型号 | P_MAX (rad) | V_MAX (rad/s) | T_MAX (N·m) | KP | KD |
-| --- | --- | --- | --- | --- | --- |
-| `MOTOR_DM4310` | 6.283185 | 30 | 10 | 0 – 500 | 0 – 5 |
-| `MOTOR_DM8009` | 12.56637 | 45 | 54 | 0 – 500 | 0 – 5 |
+| 物理量 | 下限字段 | 上限字段 | 示例范围 |
+| --- | --- | --- | --- |
+| 位置（rad） | `p_min` | `p_max` | −3.1415926 ～ 3.1415926 |
+| 速度（rad/s） | `v_min` | `v_max` | −45 ～ 45 |
+| 刚度 | `kp_min` | `kp_max` | 0 ～ 500 |
+| 阻尼 | `kd_min` | `kd_max` | 0 ～ 5 |
+| 力矩（N·m） | `t_min` | `t_max` | −54 ～ 54 |
 
-`MOTOR_NONE` 的各项量程均为 0。
+Each motor has its own ranges in `Param::limits` (`DMMotor::LimitParam`). Match the position, velocity and torque ranges to `PMAX`, `VMAX` and `TMAX` in the Damiao configuration tool. All four protocols use these three ranges to decode feedback. For MIT commands, the driver clamps all five quantities to their configured ranges before encoding them. The values below come from the `motor_yaw1` example in Section 5.
 
-`Param::model` selects the range, which corresponds to the macros in the source:
-
-| Model | P_MAX (rad) | V_MAX (rad/s) | T_MAX (N·m) | KP | KD |
-| --- | --- | --- | --- | --- | --- |
-| `MOTOR_DM4310` | 6.283185 | 30 | 10 | 0 – 500 | 0 – 5 |
-| `MOTOR_DM8009` | 12.56637 | 45 | 54 | 0 – 500 | 0 – 5 |
-
-All ranges of `MOTOR_NONE` are 0.
+| Quantity | Lower bound | Upper bound | Example range |
+| --- | --- | --- | --- |
+| Position (rad) | `p_min` | `p_max` | −3.1415926 to 3.1415926 |
+| Velocity (rad/s) | `v_min` | `v_max` | −45 to 45 |
+| Stiffness | `kp_min` | `kp_max` | 0 to 500 |
+| Damping | `kd_min` | `kd_max` | 0 to 5 |
+| Torque (N·m) | `t_min` | `t_max` | −54 to 54 |
 
 ## 3. 构造接口 / Constructor
 
 ```cpp
-DMMotor(LibXR::CAN& can_bus,
-        const Param& param = {.model = DMMotor::Model::MOTOR_DM4310,
-                              .reverse = false,
-                              .can_id = 1});
+DMMotor(LibXR::CAN& can_bus, const Param& param);
 ```
 
-依赖：
+`can_bus` 是电机所在的 CAN 总线，由 BSP 通过 `XR_REGISTER` 注册。`param` 为必填的 `DMMotor::Param`，包含以下字段。
 
-- `can_bus`：`LibXR::CAN`，电机所在的 CAN 总线，取自 BSP 的硬件注册（`XR_REGISTER`）。
+- `motor_name` 为电机名称，供 `GetName()` 读取。
+- `control_id` 为当前协议的完整发送 ID，包含该协议所需的偏移量。
+- `feedback_id` 为上位机配置的反馈 ID（`MST_ID`），独立于 `control_id`。
+- `reverse` 为 `true` 时，命令和反馈中的位置、速度和力矩取反。PVT 的速度和力矩上限保持不变。
+- `control_type` 取 `DMMotor::ControlType` 中的 `MIT`、`PV`、`V` 或 `PVT`，须与电机当前协议一致。
+- `limits` 指定第 2 节中的五组上下限。
 
-配置参数（`Param`）：
+`DMMotor::IsParamValid(param)` 检查 `motor_name` 指针非空、两个 ID 均在 `0x000` 到 `0x7FF` 之间，且每组下限小于上限。
 
-- `model`：电机型号，`DMMotor::Model::MOTOR_DM4310`、`MOTOR_DM8009` 或 `MOTOR_NONE`，默认 `MOTOR_DM4310`。
-- `reverse`：是否反向，默认 `false`。
-- `can_id`：电机控制 ID，默认 1；反馈 ID 为 `0x10 + can_id`。
+`can_bus` is the motor’s CAN bus, registered by the BSP with `XR_REGISTER`. The required `param` argument is a `DMMotor::Param` with the following fields.
 
-Dependencies:
+- `motor_name` is the name returned by `GetName()`.
+- `control_id` is the complete transmit ID, including any offset required by the protocol.
+- `feedback_id` is the feedback ID (`MST_ID`) configured independently of `control_id` in the Damiao tool.
+- `reverse` negates position, velocity and torque in commands and feedback when set to `true`. PVT velocity and torque limits retain their magnitudes.
+- `control_type` selects `MIT`, `PV`, `V` or `PVT` from `DMMotor::ControlType` and must match the motor’s active protocol.
+- `limits` sets the five pairs of bounds in Section 2.
 
-- `can_bus`: the `LibXR::CAN` bus the motor is attached to, taken from the BSP's Registration (`XR_REGISTER`).
-
-Configuration parameters (`Param`):
-
-- `model`: motor model, `DMMotor::Model::MOTOR_DM4310`, `MOTOR_DM8009` or `MOTOR_NONE`, default `MOTOR_DM4310`.
-- `reverse`: whether the direction is reversed, default `false`.
-- `can_id`: motor control ID, default 1; the feedback ID is `0x10 + can_id`.
+`DMMotor::IsParamValid(param)` checks that `motor_name` is a non-null pointer, both IDs fall within `0x000` to `0x7FF`, and each lower bound is less than its upper bound.
 
 ## 4. Topic
 
@@ -99,38 +106,47 @@ Configuration parameters (`Param`):
 
 ## 5. 配置示例 / Configuration Example
 
-`xrobot instance add QDU-Robomaster/DMMotor` 写入的实例，`can_bus` 填写为 BSP 中注册的 CAN 名称，`model`、`reverse`、`can_id` 按电机填写：
+以下配置取自当前 BSP 的 `User/xrobot.yaml`。`motor_yaw1` 使用 `can1` 上的 MIT 协议，控制 ID 为 `1`，反馈 ID 为 `0x11`。
 
-An instance written by `xrobot instance add QDU-Robomaster/DMMotor`, with `can_bus` set to a CAN name registered by the BSP, and `model`, `reverse` and `can_id` set according to the motor:
+This excerpt from the BSP’s `User/xrobot.yaml` configures `motor_yaw1` for MIT control on `can1` with control ID `1` and feedback ID `0x11`.
 
 ```yaml
 modules:
-  - module: QDU-Robomaster/DMMotor
-    id: motor_pit
+  - module: laba-111/DMMotor
+    id: motor_yaw1
     args:
       - can_bus: can1
       - param:
-          model: DMMotor::Model::MOTOR_DM4310
-          reverse: true
-          can_id: 1
+          motor_name: "dm_motor"
+          control_id: 1
+          feedback_id: 0x11
+          reverse: false
+          control_type: DMMotor::ControlType::MIT
+          limits:
+            p_min: -3.1415926
+            p_max: 3.1415926
+            v_min: -45.0
+            v_max: 45.0
+            kp_min: 0.0
+            kp_max: 500.0
+            kd_min: 0.0
+            kd_max: 5.0
+            t_min: -54.0
+            t_max: 54.0
 ```
 
-其他模块（例如 `QDU-Robomaster/Gimbal`）的 `Motor&` 参数填写本实例的 id（此处为 `motor_pit`），本实例须在它们之前列出。
+将电机实例列在使用它的模块之前。例如，`laba-111/Arm` 的 `arm_yaw1` 关节通过 `motor: '&motor_yaw1'` 引用该实例。这里使用 YAML 中的 `id`。
 
-Other Modules (for example `QDU-Robomaster/Gimbal`) take the id of this instance (here `motor_pit`) for their `Motor&` parameter; this instance is listed before them.
+List the motor before any module that uses it. For example, the `arm_yaw1` joint in `laba-111/Arm` uses `motor: '&motor_yaw1'` to reference this instance by its YAML `id`.
 
 ## 6. 依赖与硬件 / Dependencies and Hardware
 
-依赖：
+- `QDU-Robomaster/Motor` 提供本模块实现的 `Motor` 抽象接口。
+- LibXR 提供 CAN 总线、`LatestSnapshot` 和 `Timebase`。
 
-- `QDU-Robomaster/Motor`：本模块实现的电机抽象接口。
-- LibXR。
+驱动通过 CAN 标准帧与达妙电机通信，收发均使用 11 位 ID。请在达妙上位机中设置控制协议、ID 和量程，并将对应值填入实例配置。修改 `control_type` 不会切换电机内部模式。
 
-硬件：挂在 CAN 总线上的达妙电机（DM4310 或 DM8009），总线对象由 BSP 通过 `XR_REGISTER` 注册；电机的控制 ID 为 `can_id`，反馈帧 ID 为 `0x10 + can_id`。
+- `QDU-Robomaster/Motor` provides the `Motor` interface implemented by this module.
+- LibXR provides the CAN interface, `LatestSnapshot` and `Timebase`.
 
-Dependencies:
-
-- `QDU-Robomaster/Motor`: the motor abstraction interface implemented by this Module.
-- LibXR.
-
-Hardware: a Damiao motor (DM4310 or DM8009) on a CAN bus whose object the BSP registers with `XR_REGISTER`; the motor control ID is `can_id` and the feedback frame ID is `0x10 + can_id`.
+The driver communicates with a Damiao motor over CAN using standard 11-bit identifiers. Set the protocol, IDs and ranges in the Damiao configuration tool, then use the same values in the instance configuration. Changing `control_type` does not switch the motor’s internal mode.
