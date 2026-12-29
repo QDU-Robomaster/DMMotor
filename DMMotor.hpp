@@ -1,241 +1,159 @@
 #pragma once
+
 // clang-format off
 /* === MODULE MANIFEST V2 ===
-module_description: 达妙（DM）电机 CAN 驱动模块，支持 DM4310 与 DM8009 / CAN driver Module for Damiao (DM) motors, supporting the DM4310 and DM8009
+module_description: 达妙（DM）电机通用 CAN 驱动模块 / Generic CAN driver for Damiao (DM) motors
 depends:
-- id: QDU-Robomaster/Motor
-  ref: same-or-dev
+  - id: QDU-Robomaster/Motor
+    ref: same-or-dev
 === END MANIFEST === */
 // clang-format on
 
 #include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
-#include <cstring>
-#include <memory>
 
 #include "Motor.hpp"
 #include "can.hpp"
 #include "latest_snapshot.hpp"
 #include "libxr_def.hpp"
-#include "libxr_type.hpp"
+#include "libxr_time.hpp"
 #include "logger.hpp"
 #include "timebase.hpp"
 
-// DM4310 量程：位置 (rad)、速度 (rad/s)、力矩 (N·m)、KP、KD
-// DM4310 ranges: position (rad), velocity (rad/s), torque (N·m), KP, KD
-#define DM4310_PMAX (6.283185f)
-#define DM4310_VMAX (30.0f)
-#define DM4310_TMAX (10.0f)
-#define DM4310_KP_MIN (0.0f)
-#define DM4310_KP_MAX (500.0f)
-#define DM4310_KD_MIN (0.0f)
-#define DM4310_KD_MAX (5.0f)
+// 在构造函数的默认实参之前完成聚合类型定义，兼容 GCC、Clang 和 XRobot。
+// Keep the aggregate complete before the constructor's default argument is parsed.
+namespace DMMotorConfig
+{
+/// 电机当前使用的控制协议 / Active motor control protocol.
+enum class ControlType : uint8_t
+{
+  MIT = 0,  ///< MIT 模式 / MIT (0x000 + CAN_ID)
+  PV = 1,   ///< 位置速度模式 / Position and velocity (0x100 + CAN_ID)
+  V = 2,    ///< 速度模式 / Velocity (0x200 + CAN_ID)
+  PVT = 3,  ///< 力位混控模式 / Force-position control (0x300 + CAN_ID)
+};
 
-// DM8009 量程：位置 (rad)、速度 (rad/s)、力矩 (N·m)、KP、KD
-// DM8009 ranges: position (rad), velocity (rad/s), torque (N·m), KP, KD
-#define DM8009_PMAX (12.56637f)
-#define DM8009_VMAX (45.0f)
-#define DM8009_TMAX (54.0f)
-#define DM8009_KP_MIN (0.0f)
-#define DM8009_KP_MAX (500.0f)
-#define DM8009_KD_MIN (0.0f)
-#define DM8009_KD_MAX (5.0f)
+/// 单台电机的配置 / Configuration for one motor.
+struct Param
+{
+  uint16_t can_id = 1;       ///< 基础电机 ID / Base CAN_ID (1..0xFF)
+  uint16_t feedback_id = 0;  ///< 反馈 ID / MST_ID (0 => 0x10 + can_id)
+  bool reverse = false;      ///< 反转指令与反馈方向 / Reverse command and feedback signs
+  ControlType control_type = ControlType::MIT;  ///< 当前协议 / Active protocol
+  float p_max = 12.5f;          ///< 位置量程 / Symmetric PMAX (rad)
+  float v_max = 30.0f;          ///< 速度量程 / Symmetric VMAX (rad/s)
+  float t_max = 10.0f;          ///< 力矩量程 / Symmetric TMAX (N·m)
+  float pvt_max_torque = 0.0f;  ///< PVT 满电流峰值力矩 / Peak torque at I_MAX (N·m)
+};
+}  // namespace DMMotorConfig
 
-/**
- * @brief 达妙（DM）电机 CAN 驱动，实现 Motor 接口。
- *        CAN driver for Damiao (DM) motors, implementing the Motor interface.
- */
+/// 达妙电机 CAN 驱动 / Damiao CAN driver implementing the Motor interface.
 class DMMotor : public Motor
 {
  public:
-  /**
-   * @brief 电机型号。
-   *        Motor model.
-   */
-  enum class Model : uint8_t
-  {
-    MOTOR_NONE = 0,  ///< 未指定，各项量程为 0
-                     ///< Unspecified, all ranges are 0
-    MOTOR_DM4310,    ///< DM4310
-    MOTOR_DM8009,    ///< DM8009
-  };
+  using ControlType = DMMotorConfig::ControlType;
+  using Param = DMMotorConfig::Param;
 
-  /**
-   * @brief 电机配置参数。
-   *        Motor configuration parameters.
-   */
-  struct Param
-  {
-    Model model;      ///< 电机型号
-                      ///< Motor model
-    bool reverse;     ///< 反向：反馈与下发的位置、速度、力矩取反
-                      ///< Reverse: negates the position, velocity and torque of the
-                      ///< feedback and of the commands
-    uint16_t can_id;  ///< 电机控制 ID，反馈 ID 为 0x10 + can_id
-                      ///< Motor control ID; the feedback ID is 0x10 + can_id
-  };
+  static constexpr float KP_MIN = 0.0f;
+  static constexpr float KP_MAX = 500.0f;
+  static constexpr float KD_MIN = 0.0f;
+  static constexpr float KD_MAX = 5.0f;
 
-  /**
-   * @brief 型号量程。
-   *        Model ranges.
-   */
-  struct LSB
+  /// 注册标准帧反馈回调。无效配置禁止收发。
+  /// Register for standard feedback frames. Invalid configurations disable all I/O.
+  explicit DMMotor(LibXR::CAN& can_bus, const Param& param = {})
+      : param_(param),
+        can_(can_bus),
+        tx_id_(IsParamValid(param) ? ComputeTxId(param.can_id, param.control_type) : 0)
   {
-    float P_MAX;   ///< 位置量程 (rad)
-                   ///< Position range (rad)
-    float V_MAX;   ///< 速度量程 (rad/s)
-                   ///< Velocity range (rad/s)
-    float T_MAX;   ///< 力矩量程 (N·m)
-                   ///< Torque range (N·m)
-    float KD_MIN;  ///< KD 下限
-                   ///< KD lower bound
-    float KD_MAX;  ///< KD 上限
-                   ///< KD upper bound
-    float KP_MIN;  ///< KP 下限
-                   ///< KP lower bound
-    float KP_MAX;  ///< KP 上限
-                   ///< KP upper bound
-  };
-
-  /**
-   * @brief 构造 DMMotor，并在 CAN 总线上注册反馈帧接收回调。
-   *        Construct DMMotor and register the feedback-frame receive callback on the CAN
-   *        bus.
-   *
-   * @param can_bus 电机所在的 CAN 总线。
-   *                CAN bus the motor is attached to.
-   * @param param 电机配置参数。
-   *              Motor configuration parameters.
-   */
-  DMMotor(LibXR::CAN& can_bus,
-          const Param& param = {.model = DMMotor::Model::MOTOR_DM4310,
-                                .reverse = false,
-                                .can_id = 1})
-      : param_(param), feedback_{}, can_(std::addressof(can_bus))
-  {
-    switch (param_.model)
+    if (tx_id_ == 0)
     {
-      case Model::MOTOR_DM4310:
-        lsb_.P_MAX = DM4310_PMAX;
-        lsb_.V_MAX = DM4310_VMAX;
-        lsb_.T_MAX = DM4310_TMAX;
-        lsb_.KD_MIN = DM4310_KD_MIN;
-        lsb_.KD_MAX = DM4310_KD_MAX;
-        lsb_.KP_MIN = DM4310_KP_MIN;
-        lsb_.KP_MAX = DM4310_KP_MAX;
-        break;
-      case Model::MOTOR_DM8009:
-        lsb_.P_MAX = DM8009_PMAX;
-        lsb_.V_MAX = DM8009_VMAX;
-        lsb_.T_MAX = DM8009_TMAX;
-        lsb_.KD_MIN = DM8009_KD_MIN;
-        lsb_.KD_MAX = DM8009_KD_MAX;
-        lsb_.KP_MIN = DM8009_KP_MIN;
-        lsb_.KP_MAX = DM8009_KP_MAX;
-        break;
-      case Model::MOTOR_NONE:
-        lsb_.P_MAX = 0;
-        lsb_.V_MAX = 0;
-        lsb_.T_MAX = 0;
-        lsb_.KD_MIN = 0;
-        lsb_.KD_MAX = 0;
-        lsb_.KP_MIN = 0;
-        lsb_.KP_MAX = 0;
-        break;
+      last_tx_status_ = LibXR::ErrorCode::ARG_ERR;
+      return;
     }
-    // 反馈帧 ID 为 0x10 + can_id
-    uint16_t feedback_id_to_register = 0x10 + param_.can_id;
 
-    auto rx_callback = LibXR::CAN::Callback::Create(
-        [](bool in_isr, DMMotor* self, const LibXR::CAN::ClassicPack& pack)
-        { RxCallback(in_isr, self, pack); }, this);
-    can_->Register(rx_callback, LibXR::CAN::Type::STANDARD,
-                   LibXR::CAN::FilterMode::ID_RANGE, feedback_id_to_register,
-                   feedback_id_to_register);
+    const uint16_t rx_id = GetFeedbackId();
+    auto rx_callback = LibXR::CAN::Callback::Create(RxCallback, this);
+    can_.Register(rx_callback, LibXR::CAN::Type::STANDARD,
+                  LibXR::CAN::FilterMode::ID_RANGE, rx_id, rx_id);
   }
 
-  /**
-   * @brief 发送使能帧 (0xFC)。
-   *        Send the enable frame (0xFC).
-   */
-  void Enable() override
+  /// 计算控制帧与特殊帧的 ID，无效时返回 0。
+  /// Compute the control and special command ID. Zero indicates an invalid input.
+  [[nodiscard]] static constexpr uint16_t ComputeTxId(uint16_t can_id, ControlType type)
   {
-    uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC};
-    uint16_t id = param_.can_id;
-    LibXR::CAN::ClassicPack tx_pack{};
-    tx_pack.id = id;
-    tx_pack.type = LibXR::CAN::Type::STANDARD;
-    tx_pack.dlc = 8;
-    memcpy(tx_pack.data, data, 8);
-    can_->AddMessage(tx_pack);
+    if (can_id == 0 || can_id > 0xFF || type > ControlType::PVT)
+    {
+      return 0;
+    }
+    return static_cast<uint16_t>(can_id + (static_cast<uint16_t>(type) << 8));
   }
 
-  /**
-   * @brief 发送失能帧 (0xFD)。
-   *        Send the disable frame (0xFD).
-   */
-  void Disable() override
+  /// 校验 ID、协议及各量程 / Validate IDs, protocol and full-scale values.
+  [[nodiscard]] static bool IsParamValid(const Param& param)
   {
-    uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD};
-    uint16_t id = param_.can_id;
-    LibXR::CAN::ClassicPack tx_pack{};
-    tx_pack.id = id;
-    tx_pack.type = LibXR::CAN::Type::STANDARD;
-    tx_pack.dlc = 8;
-    memcpy(tx_pack.data, data, 8);
-    can_->AddMessage(tx_pack);
+    const auto positive = [](float x) { return IsFinite(x) && x > 0.0f; };
+    return ComputeTxId(param.can_id, param.control_type) != 0 &&
+           param.feedback_id <= 0x7FF && positive(param.p_max) && positive(param.v_max) &&
+           positive(param.t_max) &&
+           (param.control_type != ControlType::PVT || positive(param.pvt_max_torque));
   }
 
-  /**
-   * @brief 松开电机，等同于 Disable()。
-   *        Relax the motor; the same as Disable().
-   */
+  /// 使能电机 / Enable the motor.
+  void Enable() override { SendSpecialCommand(CMD_ENABLE); }
+
+  /// 失能电机 / Disable the motor.
+  void Disable() override { SendSpecialCommand(CMD_DISABLE); }
+
+  /// 松开电机 / Relax the motor by disabling it.
   void Relax() override { Disable(); }
 
-  /**
-   * @brief 取出最新的反馈帧并解码到反馈数据。
-   *        Take the latest feedback frame and decode it into the feedback data.
-   *
-   * @return 始终为 ErrorCode::OK。
-   *         Always ErrorCode::OK.
-   */
+  /// 清除故障 / Clear motor errors.
+  void ClearError() override { SendSpecialCommand(CMD_CLEAR_ERROR); }
+
+  /// 保存当前位置为零点 / Save the current position as the zero point.
+  void SaveZeroPoint() override { SendSpecialCommand(CMD_SAVE_ZERO_POINT); }
+
+  /// 解码最新反馈，帧长异常时保留上次有效数据。
+  /// Decode the newest feedback. An invalid length leaves the last valid sample intact.
   LibXR::ErrorCode Update() override
   {
-    LibXR::CAN::ClassicPack pack;
-    if (feedback_frame_.LoadLatest(pack))
+    LibXR::CAN::ClassicPack pack{};
+    if (!feedback_frame_.LoadLatest(pack))
     {
-      this->Decode(pack);
-      last_online_time_ = LibXR::Timebase::GetMicroseconds();
+      return LibXR::ErrorCode::OK;
     }
+    if (pack.dlc != 8)
+    {
+      return LibXR::ErrorCode::SIZE_ERR;
+    }
+
+    Decode(pack);
+    last_online_time_ = LibXR::Timebase::GetMicroseconds();
+    has_feedback_ = true;
     return LibXR::ErrorCode::OK;
   }
 
-  /**
-   * @brief 获取最近一次解码的反馈。
-   *        Get the most recently decoded feedback.
-   *
-   * @return 反馈数据的引用。
-   *         Reference to the feedback data.
-   */
+  /// 最近一次有效反馈 / Most recently decoded feedback.
   const Feedback& GetFeedback() override { return feedback_; }
 
-  /**
-   * @brief 按控制模式下发控制帧。
-   *        Send a control frame according to the control mode.
-   *
-   * @param cmd 控制命令。MODE_MIT 使用 position、velocity、kp、kd、torque；MODE_TORQUE
-   *            仅使用 torque；MODE_POSITION 使用 position、velocity；MODE_VELOCITY
-   *            使用 velocity；其他模式忽略。
-   *            Control command. MODE_MIT uses position, velocity, kp, kd and torque;
-   *            MODE_TORQUE uses only torque; MODE_POSITION uses position and velocity;
-   *            MODE_VELOCITY uses velocity; other modes are ignored.
-   */
+  /// 按已配置的协议发送命令，拒绝模式不匹配或使用非有限值的命令。
+  /// Send a command using the configured protocol. Reject mismatches and nonfinite inputs.
   void Control(const MotorCmd& cmd) override
   {
     switch (cmd.mode)
     {
       case ControlMode::MODE_POSITION:
-        PosControl(cmd.position, cmd.velocity);
+        if (param_.control_type == ControlType::PVT)
+        {
+          PVTControl(cmd.position, cmd.velocity, cmd.torque);
+        }
+        else
+        {
+          PosControl(cmd.position, cmd.velocity);
+        }
         break;
       case ControlMode::MODE_VELOCITY:
         SpdControl(cmd.velocity);
@@ -247,262 +165,268 @@ class DMMotor : public Motor
         MITControl(cmd.position, cmd.velocity, cmd.kp, cmd.kd, cmd.torque);
         break;
       default:
+        last_tx_status_ = LibXR::ErrorCode::NOT_SUPPORT;
         break;
     }
   }
 
-  /**
-   * @brief 发送清错帧 (0xFB)。
-   *        Send the clear-error frame (0xFB).
-   */
-  void ClearError() override
-  {
-    uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB};
-    uint16_t id = param_.can_id;
-    LibXR::CAN::ClassicPack tx_pack{};
-    tx_pack.id = id;
-    tx_pack.type = LibXR::CAN::Type::STANDARD;
-    tx_pack.dlc = 8;
-    memcpy(tx_pack.data, data, 8);
-    can_->AddMessage(tx_pack);
-  }
-
-  /**
-   * @brief 发送保存零点帧 (0xFE)，将当前位置设为零点。
-   *        Send the save-zero-point frame (0xFE), setting the current position as the
-   *        zero point.
-   */
-  void SaveZeroPoint() override
-  {
-    uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE};
-    uint16_t id = param_.can_id;
-    LibXR::CAN::ClassicPack tx_pack{};
-    tx_pack.id = id;
-    tx_pack.type = LibXR::CAN::Type::STANDARD;
-    tx_pack.dlc = 8;
-    memcpy(tx_pack.data, data, 8);
-    can_->AddMessage(tx_pack);
-  }
-
- private:
-  uint64_t last_online_time_;
-  Param param_;
-  LSB lsb_;
-  Motor::Feedback feedback_;
-  LibXR::CAN* can_;
-  LibXR::LatestSnapshot<LibXR::CAN::ClassicPack> feedback_frame_{LibXR::CAN::ClassicPack{}};
-
-  int FloatToUint(float x, float x_min, float x_max, int bits)
-  {
-    float span = x_max - x_min;
-    float offset = x_min;
-    return static_cast<int>((x - offset) * (static_cast<float>((1 << bits) - 1)) / span);
-  }
-
-  float UintToFloat(int x_int, float x_min, float x_max, int bits)
-  {
-    float span = x_max - x_min;
-    float offset = x_min;
-    return (static_cast<float>(x_int)) * span / (static_cast<float>((1 << bits) - 1)) +
-           offset;
-  }
-
-  /**
-   * @brief CAN 接收回调：保存最新的反馈帧，覆盖尚未取走的旧帧。
-   *        CAN receive callback: store the latest feedback frame, replacing an older
-   *        frame that has not been taken.
-   *
-   * @param in_isr 是否在中断上下文中调用。
-   *               Whether called from interrupt context.
-   * @param self DMMotor 实例指针。
-   *             Pointer to the DMMotor instance.
-   * @param pack 接收到的 CAN 数据包。
-   *             Received CAN packet.
-   */
-  static void RxCallback(bool in_isr, DMMotor* self, const LibXR::CAN::ClassicPack& pack)
-  {
-    UNUSED(in_isr);
-    self->feedback_frame_.Store(pack);
-  }
-
-  void Decode(LibXR::CAN::ClassicPack& pack)
-  {
-    feedback_.error_id = (pack.data[0]) & 0x0F;
-    feedback_.state = (pack.data[0]) >> 4;
-    feedback_.position =
-        UintToFloat(static_cast<int16_t>((pack.data[1] << 8) | pack.data[2]), -lsb_.P_MAX,
-                    lsb_.P_MAX, 16);
-
-    feedback_.omega =
-        UintToFloat(static_cast<int16_t>((pack.data[3] << 4) | (pack.data[4] >> 4)),
-                    -lsb_.V_MAX, lsb_.V_MAX, 12);
-    feedback_.velocity = feedback_.omega * 60.0f / static_cast<float>(LibXR::TWO_PI);
-    feedback_.torque =
-        UintToFloat(static_cast<int16_t>(((pack.data[4] & 0xF) << 8) | pack.data[5]),
-                    -lsb_.T_MAX, lsb_.T_MAX, 12);
-    feedback_.temp =
-        static_cast<float>(pack.data[6] > pack.data[7] ? pack.data[6] : pack.data[7]);
-
-    if (param_.reverse)
-    {
-      feedback_.position = -feedback_.position;
-      feedback_.velocity = -feedback_.velocity;
-      feedback_.torque = -feedback_.torque;
-      feedback_.omega = -feedback_.omega;
-    }
-    feedback_.abs_angle = feedback_.position;
-  }
-
- public:
-  /**
-   * @brief 获取反馈位置。
-   *        Get the feedback position.
-   *
-   * @return 位置，单位 rad。
-   *         Position in rad.
-   */
-  float GetAngle() const { return feedback_.position; }
-
-  /**
-   * @brief 获取反馈力矩。
-   *        Get the feedback torque.
-   *
-   * @return 力矩，单位 N·m。
-   *         Torque in N·m.
-   */
-  float GetTor() const { return feedback_.torque; }
-
-  /**
-   * @brief 获取反馈角速度。
-   *        Get the feedback angular velocity.
-   *
-   * @return 角速度，单位 rad/s。
-   *         Angular velocity in rad/s.
-   */
-  float GetOmega() const { return feedback_.omega; }
-
-  /**
-   * @brief 发送 MIT 控制帧。
-   *        Send an MIT control frame.
-   *
-   * 反馈温度超过 90 ℃ 时先发送失能帧并输出警告日志，随后仍发送本帧。pos、vel、tor
-   * 先按型号量程限幅。
-   * When the feedback temperature exceeds 90 ℃, the disable frame is sent and a warning
-   * is logged first, and this frame is then sent as usual. pos, vel and tor are first
-   * clamped to the model range.
-   *
-   * @param pos 目标位置，单位 rad。
-   *            Target position in rad.
-   * @param vel 目标速度，单位 rad/s。
-   *            Target velocity in rad/s.
-   * @param kp 位置刚度。
-   *           Position stiffness.
-   * @param kd 速度阻尼。
-   *           Velocity damping.
-   * @param tor 前馈力矩，单位 N·m。
-   *            Feedforward torque in N·m.
-   */
+  /// 发送 MIT 位置、速度、刚度、阻尼和前馈力矩。
+  /// Send MIT position (rad), velocity (rad/s), gains and feedforward torque (N·m).
+  /// 编码结果与特殊命令冲突时拒发并记录 ARG_ERR。
+  /// Reject encoded special commands and report ARG_ERR via GetLastTxStatus().
   void MITControl(float pos, float vel, float kp, float kd, float tor)
   {
-    if (this->feedback_.temp > 90.0f)
+    if (!CheckControl(ControlType::MIT, pos, vel, kp, kd, tor))
     {
-      Disable();
-      XR_LOG_WARN("motor %u high temperature detected",
-                  static_cast<unsigned>(param_.can_id));
+      return;
     }
-    pos = std::clamp(pos, -lsb_.P_MAX, lsb_.P_MAX);
-    vel = std::clamp(vel, -lsb_.V_MAX, lsb_.V_MAX);
-    tor = std::clamp(tor, -lsb_.T_MAX, lsb_.T_MAX);
 
-    float send_pos = param_.reverse ? -pos : pos;
-    float send_vel = param_.reverse ? -vel : vel;
-    float send_tor = param_.reverse ? -tor : tor;
+    const uint16_t pos_u = FloatToUint(ToMotorDirection(pos), param_.p_max, 16);
+    const uint16_t vel_u = FloatToUint(ToMotorDirection(vel), param_.v_max, 12);
+    const uint16_t tor_u = FloatToUint(ToMotorDirection(tor), param_.t_max, 12);
+    const uint16_t kp_u =
+        static_cast<uint16_t>(std::clamp(kp, KP_MIN, KP_MAX) * 4095.0f / KP_MAX);
+    const uint16_t kd_u =
+        static_cast<uint16_t>(std::clamp(kd, KD_MIN, KD_MAX) * 4095.0f / KD_MAX);
 
-    uint16_t pos_u = FloatToUint(send_pos, -lsb_.P_MAX, lsb_.P_MAX, 16);
-    uint16_t vel_u = FloatToUint(send_vel, -lsb_.V_MAX, lsb_.V_MAX, 12);
-    uint16_t tor_u = FloatToUint(send_tor, -lsb_.T_MAX, lsb_.T_MAX, 12);
-    uint16_t kp_u = FloatToUint(kp, lsb_.KP_MIN, lsb_.KP_MAX, 12);
-    uint16_t kd_u = FloatToUint(kd, lsb_.KD_MIN, lsb_.KD_MAX, 12);
+    auto pack = MakeFrame();
+    pack.data[0] = static_cast<uint8_t>(pos_u >> 8);
+    pack.data[1] = static_cast<uint8_t>(pos_u);
+    pack.data[2] = static_cast<uint8_t>(vel_u >> 4);
+    pack.data[3] = static_cast<uint8_t>(((vel_u & 0x0F) << 4) | (kp_u >> 8));
+    pack.data[4] = static_cast<uint8_t>(kp_u);
+    pack.data[5] = static_cast<uint8_t>(kd_u >> 4);
+    pack.data[6] = static_cast<uint8_t>(((kd_u & 0x0F) << 4) | (tor_u >> 8));
+    pack.data[7] = static_cast<uint8_t>(tor_u);
 
-    uint8_t data[8];
-    data[0] = (pos_u >> 8) & 0xFF;
-    data[1] = pos_u & 0xFF;
-    data[2] = (vel_u >> 4) & 0xFF;
-    data[3] = ((vel_u & 0xF) << 4) | ((kp_u >> 8) & 0xF);
-    data[4] = kp_u & 0xFF;
-    data[5] = (kd_u >> 4) & 0xFF;
-    data[6] = ((kd_u & 0xF) << 4) | ((tor_u >> 8) & 0xF);
-    data[7] = tor_u & 0xFF;
+    // 方向、限幅和量化都可能使普通 MIT 目标编码为特殊命令。
+    // Check the final payload after direction reversal, clamping and quantization.
+    if (pack.data[7] >= CMD_CLEAR_ERROR && pack.data[7] <= CMD_SAVE_ZERO_POINT &&
+        std::all_of(pack.data, pack.data + 7, [](uint8_t b) { return b == 0xFF; }))
+    {
+      last_tx_status_ = LibXR::ErrorCode::ARG_ERR;
+      return;
+    }
+    last_tx_status_ = can_.AddMessage(pack);
+  }
 
-    uint16_t id = param_.can_id;
-    LibXR::CAN::ClassicPack tx_pack{};
-    tx_pack.id = id;
-    tx_pack.type = LibXR::CAN::Type::STANDARD;
-    tx_pack.dlc = 8;
-    memcpy(tx_pack.data, data, 8);
-    can_->AddMessage(tx_pack);
+  /// 反馈位置 / Position (rad).
+  [[nodiscard]] float GetAngle() const { return feedback_.position; }
+
+  /// 反馈力矩 / Torque (N·m).
+  [[nodiscard]] float GetTor() const { return feedback_.torque; }
+
+  /// 反馈力矩，兼容重构版接口 / Torque (N·m), also available as GetTor().
+  [[nodiscard]] float GetTorque() const { return GetTor(); }
+
+  /// 反馈角速度 / Angular velocity (rad/s).
+  [[nodiscard]] float GetOmega() const { return feedback_.omega; }
+
+  /// 实际发送 ID / Effective transmit ID.
+  [[nodiscard]] uint16_t GetControlId() const { return tx_id_; }
+
+  /// 实际反馈 ID / Effective feedback ID.
+  [[nodiscard]] uint16_t GetFeedbackId() const
+  {
+    return param_.feedback_id != 0 ? param_.feedback_id
+                                   : static_cast<uint16_t>(0x10 + param_.can_id);
+  }
+
+  /// 已配置的协议 / Configured control protocol.
+  [[nodiscard]] ControlType GetControlType() const { return param_.control_type; }
+
+  /// 最近一次控制或特殊命令的状态 / Status of the last command.
+  [[nodiscard]] LibXR::ErrorCode GetLastTxStatus() const { return last_tx_status_; }
+
+  /// 最近一次成功解码的时间 / Time of the last successful decode.
+  [[nodiscard]] LibXR::MicrosecondTimestamp GetLastOnlineTime() const
+  {
+    return last_online_time_;
+  }
+
+  /// 是否在超时时间内收到有效反馈 / Check for valid feedback within the timeout.
+  [[nodiscard]] bool IsOnline(uint64_t timeout_us = 100000) const
+  {
+    return has_feedback_ &&
+           (LibXR::Timebase::GetMicroseconds() - last_online_time_).ToMicrosecond() <=
+               timeout_us;
   }
 
  private:
-  void PosControl(float pos, float vel)
+  static constexpr uint8_t CMD_CLEAR_ERROR = 0xFB;
+  static constexpr uint8_t CMD_ENABLE = 0xFC;
+  static constexpr uint8_t CMD_DISABLE = 0xFD;
+  static constexpr uint8_t CMD_SAVE_ZERO_POINT = 0xFE;
+
+  static bool IsFinite(float value)
   {
-    if (this->feedback_.temp > 90.0f)
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    // 快速数学优化可能消除 isfinite 及等价的位检查，显式读取 float32 指数位。
+    // Fast math can fold both isfinite and equivalent bit tests to true.
+    const volatile uint32_t raw = std::bit_cast<uint32_t>(value);
+    return (raw & 0x7F800000U) != 0x7F800000U;
+#else
+    return std::isfinite(value);
+#endif
+  }
+
+  template <typename... Values>
+  bool CheckControl(ControlType expected, Values... values)
+  {
+    if (tx_id_ == 0 || !(IsFinite(values) && ...))
     {
+      last_tx_status_ = LibXR::ErrorCode::ARG_ERR;
+      return false;
+    }
+    if (param_.control_type != expected)
+    {
+      last_tx_status_ = LibXR::ErrorCode::STATE_ERR;
+      return false;
+    }
+    if (feedback_.temp > (expected == ControlType::V ? 85.0f : 90.0f))
+    {
+      Disable();
       XR_LOG_WARN("motor %u high temperature detected",
                   static_cast<unsigned>(param_.can_id));
-      Disable();
+      if (last_tx_status_ == LibXR::ErrorCode::OK)
+      {
+        last_tx_status_ = LibXR::ErrorCode::STATE_ERR;
+      }
+      return false;
     }
-    pos = std::clamp(pos, -lsb_.P_MAX, lsb_.P_MAX);
-    vel = std::clamp(vel, -lsb_.V_MAX, lsb_.V_MAX);
+    return true;
+  }
 
-    float send_pos = param_.reverse ? -pos : pos;
-    float send_vel = param_.reverse ? -vel : vel;
+  LibXR::CAN::ClassicPack MakeFrame(uint8_t dlc = 8) const
+  {
+    return {tx_id_, LibXR::CAN::Type::STANDARD, dlc, {}};
+  }
 
-    uint8_t data[8];
-    uint8_t* pbuf = reinterpret_cast<uint8_t*>(&send_pos);
-    uint8_t* vbuf = reinterpret_cast<uint8_t*>(&send_vel);
-
-    for (int i = 0; i < 4; ++i)
+  void SendSpecialCommand(uint8_t command)
+  {
+    if (tx_id_ == 0)
     {
-      data[i] = pbuf[i];
-      data[i + 4] = vbuf[i];
+      last_tx_status_ = LibXR::ErrorCode::ARG_ERR;
+      return;
     }
+    auto pack = MakeFrame();
+    std::fill_n(pack.data, 7, 0xFF);
+    pack.data[7] = command;
+    last_tx_status_ = can_.AddMessage(pack);
+  }
 
-    uint16_t id = param_.can_id;
-    LibXR::CAN::ClassicPack tx_pack{};
-    tx_pack.id = id;
-    tx_pack.type = LibXR::CAN::Type::STANDARD;
-    tx_pack.dlc = 8;
-    memcpy(tx_pack.data, data, 8);
-    can_->AddMessage(tx_pack);
+  float ToMotorDirection(float value) const { return param_.reverse ? -value : value; }
+
+  // 先限幅再做除法，避免后续缩放时溢出。
+  // Finish the division before scaling, even when fast math allows reassociation.
+  static float Normalize(float value, float max)
+  {
+    const float bounded = std::clamp(value, -max, max);
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    const volatile float normalized = bounded / max;
+    return normalized;
+#else
+    return bounded / max;
+#endif
+  }
+
+  static uint16_t FloatToUint(float value, float max, uint8_t bits)
+  {
+    const float normalized = Normalize(value, max);
+    const float raw_max = static_cast<float>((1U << bits) - 1U);
+    return static_cast<uint16_t>((normalized + 1.0f) * 0.5f * raw_max);
+  }
+
+  static float UintToFloat(uint16_t value, float max, uint8_t bits)
+  {
+    const float raw_max = static_cast<float>((1U << bits) - 1U);
+    return (2.0f * value / raw_max - 1.0f) * max;
+  }
+
+  static void WriteUint16(uint8_t* data, uint16_t value)
+  {
+    data[0] = static_cast<uint8_t>(value);
+    data[1] = static_cast<uint8_t>(value >> 8);
+  }
+
+  static void WriteFloat(uint8_t* data, float value)
+  {
+    const uint32_t raw = std::bit_cast<uint32_t>(value);
+    WriteUint16(data, static_cast<uint16_t>(raw));
+    WriteUint16(data + 2, static_cast<uint16_t>(raw >> 16));
+  }
+
+  void PosControl(float pos, float vel)
+  {
+    if (!CheckControl(ControlType::PV, pos, vel))
+    {
+      return;
+    }
+    auto pack = MakeFrame();
+    WriteFloat(pack.data, ToMotorDirection(pos));
+    WriteFloat(pack.data + 4, ToMotorDirection(vel));
+    last_tx_status_ = can_.AddMessage(pack);
   }
 
   void SpdControl(float vel)
   {
-    if (this->feedback_.temp > 85.0f)
+    if (!CheckControl(ControlType::V, vel))
     {
-      Disable();
-      XR_LOG_WARN("motor %u high temperature detected",
-                  static_cast<unsigned>(param_.can_id));
+      return;
     }
-
-    vel = std::clamp(vel, -lsb_.V_MAX, lsb_.V_MAX);
-    float send_vel = param_.reverse ? -vel : vel;
-
-    uint8_t data[4];
-    uint8_t* vbuf = reinterpret_cast<uint8_t*>(&send_vel);
-
-    for (int i = 0; i < 4; ++i)
-    {
-      data[i] = vbuf[i];
-    }
-
-    uint32_t id = param_.can_id;
-    LibXR::CAN::ClassicPack tx_pack{};
-    tx_pack.id = id;
-    tx_pack.type = LibXR::CAN::Type::STANDARD;
-    tx_pack.dlc = 8;
-    memcpy(tx_pack.data, data, 4);
-    can_->AddMessage(tx_pack);
+    auto pack = MakeFrame(4);
+    WriteFloat(pack.data, ToMotorDirection(vel));
+    last_tx_status_ = can_.AddMessage(pack);
   }
+
+  void PVTControl(float pos, float vel, float tor)
+  {
+    if (!CheckControl(ControlType::PVT, pos, vel, tor))
+    {
+      return;
+    }
+
+    // PVT 的速度和电流是无符号幅值，电流以 I_MAX 为基准。
+    // The unsigned speed and current limits use magnitudes. Current is relative to I_MAX.
+    const auto v_des = static_cast<uint16_t>(std::min(std::abs(vel), 100.0f) * 100.0f);
+    const auto i_des =
+        static_cast<uint16_t>(Normalize(std::abs(tor), param_.pvt_max_torque) * 10000.0f);
+
+    auto pack = MakeFrame();
+    WriteFloat(pack.data, ToMotorDirection(pos));
+    WriteUint16(pack.data + 4, v_des);
+    WriteUint16(pack.data + 6, i_des);
+    last_tx_status_ = can_.AddMessage(pack);
+  }
+
+  static void RxCallback(bool, DMMotor* self, const LibXR::CAN::ClassicPack& pack)
+  {
+    self->feedback_frame_.Store(pack);
+  }
+
+  void Decode(const LibXR::CAN::ClassicPack& pack)
+  {
+    const auto pos_u = static_cast<uint16_t>((pack.data[1] << 8) | pack.data[2]);
+    const auto vel_u = static_cast<uint16_t>((pack.data[3] << 4) | (pack.data[4] >> 4));
+    const auto tor_u = static_cast<uint16_t>(((pack.data[4] & 0x0F) << 8) | pack.data[5]);
+
+    feedback_.error_id = pack.data[0] & 0x0F;
+    feedback_.state = pack.data[0] >> 4;
+    feedback_.position = ToMotorDirection(UintToFloat(pos_u, param_.p_max, 16));
+    feedback_.omega = ToMotorDirection(UintToFloat(vel_u, param_.v_max, 12));
+    feedback_.velocity = feedback_.omega * (60.0f / static_cast<float>(LibXR::TWO_PI));
+    feedback_.torque = ToMotorDirection(UintToFloat(tor_u, param_.t_max, 12));
+    feedback_.temp = static_cast<float>(std::max(pack.data[6], pack.data[7]));
+    feedback_.abs_angle = feedback_.position;
+  }
+
+  const Param param_;
+  LibXR::CAN& can_;
+  LibXR::MicrosecondTimestamp last_online_time_{};
+  Motor::Feedback feedback_{};
+  LibXR::LatestSnapshot<LibXR::CAN::ClassicPack> feedback_frame_{
+      LibXR::CAN::ClassicPack{}};
+  const uint16_t tx_id_;
+  bool has_feedback_ = false;
+  LibXR::ErrorCode last_tx_status_ = LibXR::ErrorCode::OK;
 };
