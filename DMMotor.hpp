@@ -364,7 +364,9 @@ class DMMotor : public Motor
     }
     auto pack = MakeFrame();
     WriteFloat(pack.data, ToMotorDirection(pos));
-    WriteFloat(pack.data + 4, ToMotorDirection(vel));
+    // PV 速度字段表示运动过程中的最大绝对速度，始终发送非负幅值。
+    // The PV velocity field is the maximum speed magnitude during motion.
+    WriteFloat(pack.data + 4, std::abs(vel));
     last_tx_status_ = can_.AddMessage(pack);
   }
 

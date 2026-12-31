@@ -18,9 +18,9 @@ Each `DMMotor` implements `Motor` for one motor. Match the protocol, base `CAN_I
 | `V` | `MODE_VELOCITY` | `0x200 + can_id` | 4 | `velocity`，一个小端浮点数 / One little-endian float |
 | `PVT` | `MODE_POSITION` | `0x300 + can_id` | 8 | 浮点位置、速度上限、电流上限 / Float position, speed limit and current limit |
 
-命令中的位置、速度和力矩分别使用 rad、rad/s 和 N·m，驱动忽略 `reduction_ratio`。`reverse = true` 时，有方向的指令和反馈取反。PV、V、PVT 的浮点目标保留完整数值，支持多圈位置。PVT 的速度和电流上限始终取幅值。
+命令中的位置、速度和力矩分别使用 rad、rad/s 和 N·m，驱动忽略 `reduction_ratio`。`reverse = true` 时，有方向的指令和反馈取反。PV、V、PVT 的浮点目标保留完整数值，支持多圈位置。PV 的速度上限和 PVT 的速度、电流上限始终取幅值。
 
-Commands use rad, rad/s and N·m. The driver ignores `reduction_ratio`. With `reverse = true`, signed commands and feedback change sign. PV, V and PVT preserve the full magnitude of floating-point targets, including multi-turn positions. PVT speed and current limits are unsigned.
+Commands use rad, rad/s and N·m. The driver ignores `reduction_ratio`. With `reverse = true`, signed commands and feedback change sign. PV, V and PVT preserve the full magnitude of floating-point targets, including multi-turn positions. The PV speed limit and PVT speed and current limits are unsigned.
 
 `Enable()`、`Disable()`、`ClearError()`、`SaveZeroPoint()` 分别发送 `0xFC`、`0xFD`、`0xFB`、`0xFE`，与控制帧共用发送 ID。`Relax()` 等同于 `Disable()`。控制时若反馈温度超过 90 °C（V 模式为 85 °C），驱动只发送失能帧并记录告警。
 
