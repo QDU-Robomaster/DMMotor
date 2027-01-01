@@ -18,13 +18,13 @@ Each `DMMotor` implements `Motor` for one motor. Match the protocol, base `CAN_I
 | `V` | `MODE_VELOCITY` | `0x200 + can_id` | 4 | `velocity`，一个小端浮点数 / One little-endian float |
 | `PVT` | `MODE_POSITION` | `0x300 + can_id` | 8 | 浮点位置、速度上限、电流上限 / Float position, speed limit and current limit |
 
-命令中的位置、速度和力矩分别使用 rad、rad/s 和 N·m，驱动忽略 `reduction_ratio`。`reverse = true` 时，有方向的指令和反馈取反。PV、V、PVT 的浮点目标保留完整数值，支持多圈位置。PVT 的速度和电流上限始终取幅值。
+命令中的位置、速度和力矩分别使用 rad、rad/s 和 N·m，驱动忽略 `reduction_ratio`。`reverse = true` 时，有方向的指令和反馈取反。PV、V、PVT 的浮点目标保留完整数值，支持多圈位置。PV 的速度字段以及 PVT 的速度和电流上限按幅值编码，不受 `reverse` 取反，运动方向由目标位置决定。
 
-Commands use rad, rad/s and N·m. The driver ignores `reduction_ratio`. With `reverse = true`, signed commands and feedback change sign. PV, V and PVT preserve the full magnitude of floating-point targets, including multi-turn positions. PVT speed and current limits are unsigned.
+Commands use rad, rad/s and N·m. The driver ignores `reduction_ratio`. With `reverse = true`, signed commands and feedback change sign. PV, V and PVT preserve the full magnitude of floating-point targets, including multi-turn positions. The PV speed limit and the PVT speed and current limits are encoded as unsigned magnitudes unaffected by `reverse`; motion direction follows the position target.
 
-`Enable()`、`Disable()`、`ClearError()`、`SaveZeroPoint()` 分别发送 `0xFC`、`0xFD`、`0xFB`、`0xFE`，与控制帧共用发送 ID。`Relax()` 等同于 `Disable()`。控制时若反馈温度超过 90 °C（V 模式为 85 °C），驱动只发送失能帧并记录告警。
+`Enable()`、`Disable()`、`ClearError()`、`SaveZeroPoint()` 分别发送 `0xFC`、`0xFD`、`0xFB`、`0xFE`，与控制帧共用发送 ID。`Relax()` 等同于 `Disable()`。控制时若反馈温度超过 90 °C（V 模式为 85 °C），驱动只发送失能帧；连续过温期间只记录一次告警，温度恢复后再过温会重新告警。
 
-`Enable()`, `Disable()`, `ClearError()` and `SaveZeroPoint()` send `0xFC`, `0xFD`, `0xFB` and `0xFE` on the same ID as control frames. `Relax()` calls `Disable()`. If the feedback temperature exceeds 90 °C (85 °C in V mode), a control request sends only a disable frame and logs a warning.
+`Enable()`, `Disable()`, `ClearError()` and `SaveZeroPoint()` send `0xFC`, `0xFD`, `0xFB` and `0xFE` on the same ID as control frames. `Relax()` calls `Disable()`. If the feedback temperature exceeds 90 °C (85 °C in V mode), a control request sends only a disable frame; a warning is logged once per continuous overtemperature episode and resets after the temperature returns within range.
 
 **MIT 保留帧 / Reserved MIT frames**
 
@@ -107,9 +107,9 @@ explicit DMMotor(LibXR::CAN& can_bus, const Param& param = {});
 | `t_max` | `10.0f` | `TMAX` (N·m) |
 | `pvt_max_torque` | `0.0f` | 仅 PVT 要求有限正值 / Finite positive value required for PVT only (N·m) |
 
-可在构造前调用 `DMMotor::IsParamValid(param)`。无效实例不注册反馈、不发帧。`GetControlId()` 和 `GetFeedbackId()` 返回实际收发 ID。
+可在构造前调用 `DMMotor::IsParamValid(param)`。无效实例不注册反馈、不发帧，`GetControlId()` 和 `GetFeedbackId()` 均返回 `0`。
 
-Use `DMMotor::IsParamValid(param)` before construction. An invalid instance neither registers for feedback nor transmits frames. `GetControlId()` and `GetFeedbackId()` report the effective transmit and receive IDs.
+Use `DMMotor::IsParamValid(param)` before construction. An invalid instance neither registers for feedback nor transmits frames; both `GetControlId()` and `GetFeedbackId()` return `0`.
 
 ## 4. Topic
 
@@ -165,9 +165,9 @@ For configurations with `control_id` and `limits`, record the old values before 
 
 ## 8. 本地协议测试 / Local Protocol Tests
 
-MIT 回归测试使用模拟 CAN 总线验证四种保留帧均被拒发，显式特殊命令仍可发送，并在反向和限幅条件下遍历全部 4096 个力矩编码。需要 C++20、LibXR（含 Eigen）和 Motor 源码，无需连接硬件。
+协议测试使用模拟 CAN 总线验证四种协议的发送 ID 与帧长、非法配置拦截、MIT 四种保留帧拒发、反向和限幅下的全部 4096 个力矩编码、增益满量程编码、PV/V/PVT 报文格式、错误码路径、反馈解码与在线状态以及过温保护。需要 C++20、LibXR（含 Eigen）和 Motor 源码，无需连接硬件。
 
-The MIT regression test uses a simulated CAN bus to verify that all four reserved payloads are rejected and explicit special commands still transmit. It checks all 4096 torque codes with direction reversal and clamping. The test requires C++20, LibXR with Eigen, and the Motor sources. No hardware is needed.
+The protocol test uses a simulated CAN bus to verify TX IDs and DLCs for all four protocols, invalid configuration rejection, rejection of all four reserved MIT frames, all 4096 torque codes with reversal and clamping, full-scale gain encoding, PV/V/PVT frame formats, error status paths, feedback decoding and online state, and overtemperature protection. The test requires C++20, LibXR with Eigen, and the Motor sources. No hardware is needed.
 
 ```sh
 cmake -S tests -B /tmp/dmmotor-protocol \

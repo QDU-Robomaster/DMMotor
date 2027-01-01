@@ -184,10 +184,8 @@ class DMMotor : public Motor
     const uint16_t pos_u = FloatToUint(ToMotorDirection(pos), param_.p_max, 16);
     const uint16_t vel_u = FloatToUint(ToMotorDirection(vel), param_.v_max, 12);
     const uint16_t tor_u = FloatToUint(ToMotorDirection(tor), param_.t_max, 12);
-    const uint16_t kp_u =
-        static_cast<uint16_t>(std::clamp(kp, KP_MIN, KP_MAX) * 4095.0f / KP_MAX);
-    const uint16_t kd_u =
-        static_cast<uint16_t>(std::clamp(kd, KD_MIN, KD_MAX) * 4095.0f / KD_MAX);
+    const uint16_t kp_u = UnsignedFloatToUint(kp, KP_MAX, 12);
+    const uint16_t kd_u = UnsignedFloatToUint(kd, KD_MAX, 12);
 
     auto pack = MakeFrame();
     pack.data[0] = static_cast<uint8_t>(pos_u >> 8);
@@ -228,6 +226,10 @@ class DMMotor : public Motor
   /// 实际反馈 ID / Effective feedback ID.
   [[nodiscard]] uint16_t GetFeedbackId() const
   {
+    if (tx_id_ == 0)
+    {
+      return 0;
+    }
     return param_.feedback_id != 0 ? param_.feedback_id
                                    : static_cast<uint16_t>(0x10 + param_.can_id);
   }
@@ -283,17 +285,24 @@ class DMMotor : public Motor
       last_tx_status_ = LibXR::ErrorCode::STATE_ERR;
       return false;
     }
+    // 保留既有过温阈值：V 模式 85 °C，其余模式 90 °C。
+    // Keep existing thermal cutoffs: 85 C in V mode, 90 C in other modes.
     if (feedback_.temp > (expected == ControlType::V ? 85.0f : 90.0f))
     {
       Disable();
-      XR_LOG_WARN("motor %u high temperature detected",
-                  static_cast<unsigned>(param_.can_id));
+      if (!overtemp_warned_)
+      {
+        XR_LOG_WARN("motor %u high temperature detected",
+                    static_cast<unsigned>(param_.can_id));
+        overtemp_warned_ = true;
+      }
       if (last_tx_status_ == LibXR::ErrorCode::OK)
       {
         last_tx_status_ = LibXR::ErrorCode::STATE_ERR;
       }
       return false;
     }
+    overtemp_warned_ = false;
     return true;
   }
 
@@ -337,6 +346,18 @@ class DMMotor : public Motor
     return static_cast<uint16_t>((normalized + 1.0f) * 0.5f * raw_max);
   }
 
+  static uint16_t UnsignedFloatToUint(float value, float max, uint8_t bits)
+  {
+    const float bounded = std::clamp(value, 0.0f, max);
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+    const volatile float normalized = bounded / max;
+#else
+    const float normalized = bounded / max;
+#endif
+    const float raw_max = static_cast<float>((1U << bits) - 1U);
+    return static_cast<uint16_t>(normalized * raw_max);
+  }
+
   static float UintToFloat(uint16_t value, float max, uint8_t bits)
   {
     const float raw_max = static_cast<float>((1U << bits) - 1U);
@@ -364,7 +385,9 @@ class DMMotor : public Motor
     }
     auto pack = MakeFrame();
     WriteFloat(pack.data, ToMotorDirection(pos));
-    WriteFloat(pack.data + 4, ToMotorDirection(vel));
+    // PV 模式的 v_des 为最大速度幅值，方向由目标位置决定，不受 reverse 取反。
+    // In PV mode, v_des is the speed-limit magnitude; direction follows the position target.
+    WriteFloat(pack.data + 4, std::abs(vel));
     last_tx_status_ = can_.AddMessage(pack);
   }
 
@@ -427,6 +450,7 @@ class DMMotor : public Motor
   LibXR::LatestSnapshot<LibXR::CAN::ClassicPack> feedback_frame_{
       LibXR::CAN::ClassicPack{}};
   const uint16_t tx_id_;
-  bool has_feedback_ = false;
+  bool has_feedback_ : 1 = false;
+  bool overtemp_warned_ : 1 = false;
   LibXR::ErrorCode last_tx_status_ = LibXR::ErrorCode::OK;
 };
